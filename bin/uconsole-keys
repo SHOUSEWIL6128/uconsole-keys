@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""uconsole-keys: one shortcut list, generated for labwc, Hyprland, sway, i3 and Openbox.
+
+  uconsole-keys detect                 show which window manager is running
+  uconsole-keys apply [--wm W] [--mod M] [--no-reload] [--dry-run]
+  uconsole-keys remove [--wm W]        take the generated shortcuts back out
+  uconsole-keys list                   print every shortcut
+  uconsole-keys show                   popup window with every shortcut
+  uconsole-keys check                  report apps the shortcuts need but are missing
+  uconsole-keys shot region|full       screenshot helper (grim + slurp + wl-copy)
+"""
+import argparse
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from xml.sax.saxutils import escape, quoteattr
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "uconsole-keys")
+USER_SHORTCUTS = os.path.join(CFG_DIR, "shortcuts.conf")
+STATE_FILE = os.path.join(CFG_DIR, "state")
+SELF = os.path.abspath(__file__)
+BEGIN = "uconsole-keys:begin"
+END = "uconsole-keys:end"
+WMS = ("labwc", "hyprland", "sway", "i3", "openbox")
+
+# "auto" settings pick the first installed app: (binary, full command)
+AUTO = {
+    "terminal": [("foot", "foot"), ("lxterminal", "lxterminal"), ("alacritty", "alacritty"),
+                 ("kitty", "kitty"), ("xterm", "xterm"), ("x-terminal-emulator", "x-terminal-emulator")],
+    "launcher": [("fuzzel", "fuzzel"), ("wofi", "wofi --show drun"), ("rofi", "rofi -show drun"),
+                 ("bemenu-run", "bemenu-run"), ("dmenu_run", "dmenu_run")],
+    "browser": [("chromium", "chromium"), ("chromium-browser", "chromium-browser"),
+                ("firefox", "firefox"), ("firefox-esr", "firefox-esr")],
+    "files": [("pcmanfm", "pcmanfm"), ("thunar", "thunar"), ("nautilus", "nautilus"),
+              ("dolphin", "dolphin")],
+}
+
+MOD_NAMES = {"alt": "ALT", "ctrl": "CTRL", "control": "CTRL", "shift": "SHIFT",
+             "super": "SUPER", "win": "SUPER", "cmd": "SUPER"}
+KEY_NAMES = {"return": "Return", "enter": "Return", "space": "space", "tab": "Tab",
+             "escape": "Escape", "esc": "Escape", "left": "Left", "right": "Right",
+             "up": "Up", "down": "Down", "print": "Print", "delete": "Delete",
+             "backspace": "BackSpace", "home": "Home", "end": "End",
+             "pageup": "Prior", "pagedown": "Next"}
+KEY_DISPLAY = {"slash": "/", "minus": "-", "equal": "=", "bracketleft": "[",
+               "bracketright": "]", "space": "Space", "Prior": "PageUp", "Next": "PageDown"}
+MOD_DISPLAY = {"ALT": "Alt", "SUPER": "Super", "CTRL": "Ctrl", "SHIFT": "Shift"}
+DIRS = ("l", "r", "u", "d")
+
+
+def die(msg):
+    sys.exit(f"uconsole-keys: {msg}")
+
+
+def warn(msg):
+    print(f"uconsole-keys: {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- parsing
+
+def find_shortcuts():
+    here = os.path.dirname(SELF)
+    for p in (os.environ.get("UCK_SHORTCUTS"), USER_SHORTCUTS,
+              os.path.join(here, "..", "shortcuts.conf"), os.path.join(here, "shortcuts.conf")):
+        if p and os.path.isfile(p):
+            return os.path.normpath(p)
+    die("shortcuts.conf not found (run install.sh first)")
+
+
+def load(path):
+    settings, entries, section = {}, [], ""
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^\[(.+)\]$", line)
+            if m:
+                section = m.group(1)
+                continue
+            if "|" in line:
+                parts = [x.strip() for x in line.split("|", 3)]
+                parts += [""] * (4 - len(parts))
+                entries.append({"section": section, "keys": parts[0], "action": parts[1],
+                                "desc": parts[2], "arg": parts[3], "line": n})
+                continue
+            m = re.match(r"^(\w+)\s*=\s*(.*)$", line)
+            if m:
+                settings[m.group(1)] = m.group(2).strip()
+            else:
+                warn(f"{path}:{n}: ignored line: {line}")
+    return settings, entries
+
+
+def first_installed(cands):
+    for binary, cmd in cands:
+        if shutil.which(binary):
+            return cmd
+    return cands[0][1]
+
+
+def resolve_settings(settings):
+    s = dict(settings)
+    for name, cands in AUTO.items():
+        if s.get(name, "auto") == "auto":
+            s[name] = first_installed(cands)
+    s["uck"] = s.get("uck") or SELF
+    return s
+
+
+def split_keys(spec, mod):
+    parts = [p.strip() for p in spec.split("+") if p.strip()]
+    if not parts:
+        raise ValueError("empty key")
+    key, mods = parts[-1], []
+    for p in parts[:-1]:
+        m = mod if p.lower() == "mod" else MOD_NAMES.get(p.lower())
+        if not m:
+            raise ValueError(f"unknown modifier '{p}'")
+        if m not in mods:
+            mods.append(m)
+    low = key.lower()
+    if low in KEY_NAMES:
+        key = KEY_NAMES[low]
+    elif re.match(r"^f\d+$", low):
+        key = low.upper()
+    elif key.startswith("XF86"):
+        pass
+    else:
+        key = low
+    return mods, key
+
+
+def prepare(entries, settings, mod):
+    """Resolve modifiers, keys and $variables; drop and report bad entries."""
+    items, seen = [], {}
+    for e in entries:
+        try:
+            mods, key = split_keys(e["keys"], mod)
+        except ValueError as err:
+            warn(f"line {e['line']}: {err}; skipped")
+            continue
+        action, arg = e["action"], e["arg"]
+        if action in ("focus", "move", "resize") and arg not in DIRS:
+            warn(f"line {e['line']}: {action} needs l, r, u or d; skipped")
+            continue
+        if action in ("workspace", "sendto") and not arg.isdigit():
+            warn(f"line {e['line']}: {action} needs a number; skipped")
+            continue
+        if action in ("exec", "exec-repeat"):
+            if not arg:
+                warn(f"line {e['line']}: exec needs a command; skipped")
+                continue
+            arg = re.sub(r"\$(\w+)", lambda m: settings.get(m.group(1), m.group(0)), arg)
+        combo = (tuple(sorted(mods)), key.lower())
+        if combo in seen:
+            warn(f"line {e['line']}: {e['keys']} is already used on line {seen[combo]}")
+        seen[combo] = e["line"]
+        items.append({**e, "mods": mods, "key": key, "arg": arg})
+    return items
+
+
+def display_combo(item):
+    key = KEY_DISPLAY.get(item["key"], item["key"])
+    if len(key) == 1:
+        key = key.upper()
+    elif key[0].islower():
+        key = key[0].upper() + key[1:]
+    return " + ".join([MOD_DISPLAY[m] for m in item["mods"]] + [key])
+
+
+def render_list(items):
+    out, last = [], None
+    for it in items:
+        if it["section"] != last:
+            if out:
+                out.append("")
+            out.append(f"── {it['section']} ──")
+            last = it["section"]
+        out.append(f"{display_combo(it)}  —  {it['desc']}")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- generators
+
+def gen_hyprland(items, mod):
+    def act(a, arg):
+        table = {
+            "exec": ("bind", "exec", arg), "exec-repeat": ("bindel", "exec", arg),
+            "close": ("bind", "killactive", ""), "fullscreen": ("bind", "fullscreen", "0"),
+            "float": ("bind", "togglefloating", ""), "next-window": ("bind", "cyclenext", ""),
+            "focus": ("bind", "movefocus", arg), "move": ("bind", "movewindow", arg),
+            "resize": ("binde", "resizeactive",
+                       {"l": "-40 0", "r": "40 0", "u": "0 -40", "d": "0 40"}.get(arg, "")),
+            "workspace": ("bind", "workspace", arg), "sendto": ("bind", "movetoworkspace", arg),
+            "reload": ("bind", "exec", "hyprctl reload"), "exit": ("bind", "exit", ""),
+        }
+        return table.get(a)
+
+    out = ["# Generated by uconsole-keys. Edit ~/.config/uconsole-keys/shortcuts.conf,",
+           "# then run: uconsole-keys apply", f"# Main modifier: {mod}"]
+    last = None
+    for it in items:
+        r = act(it["action"], it["arg"])
+        if not r:
+            warn(f"line {it['line']}: action '{it['action']}' not supported on hyprland; skipped")
+            continue
+        if it["section"] != last:
+            out += ["", f"# {it['section']}"]
+            last = it["section"]
+        kind, disp, a = r
+        out.append(f"{kind} = {' '.join(it['mods'])}, {it['key']}, {disp},"
+                   f"{' ' + a if a else ''} # {it['desc']}")
+    return "\n".join(out) + "\n"
+
+
+def gen_sway(items, mod):
+    sway_mods = {"ALT": "Mod1", "SUPER": "Mod4", "CTRL": "Ctrl", "SHIFT": "Shift"}
+
+    def act(a, arg):
+        if a in ("exec", "exec-repeat"):
+            return f"exec {arg}"
+        words = {"l": "left", "r": "right", "u": "up", "d": "down"}
+        resize = {"l": "shrink width 40px", "r": "grow width 40px",
+                  "u": "shrink height 40px", "d": "grow height 40px"}
+        table = {"close": "kill", "fullscreen": "fullscreen toggle", "float": "floating toggle",
+                 "next-window": "focus next", "reload": "reload", "exit": "exit",
+                 "focus": f"focus {words.get(arg, '')}", "move": f"move {words.get(arg, '')}",
+                 "resize": f"resize {resize.get(arg, '')}",
+                 "workspace": f"workspace number {arg}",
+                 "sendto": f"move container to workspace number {arg}"}
+        return table.get(a)
+
+    out = ["# Generated by uconsole-keys. Edit ~/.config/uconsole-keys/shortcuts.conf,",
+           "# then run: uconsole-keys apply", f"# Main modifier: {mod}"]
+    for it in items:
+        cmd = act(it["action"], it["arg"])
+        if not cmd:
+            warn(f"line {it['line']}: action '{it['action']}' not supported; skipped")
+            continue
+        combo = "+".join([sway_mods[m] for m in it["mods"]] + [it["key"]])
+        out += [f"# {it['desc']}", f"bindsym {combo} {cmd}"]
+    return "\n".join(out) + "\n"
+
+
+def xml_actions(a, arg, flavor):
+    ob = flavor == "openbox"
+    words = {"l": "left", "r": "right", "u": "up", "d": "down"}
+    edge = {"l": "West", "r": "East", "u": "North", "d": "South"}
+    if a in ("exec", "exec-repeat"):
+        return [("Execute", {"command": arg})]
+    simple = {"close": "Close", "fullscreen": "ToggleFullscreen", "float": "ToggleMaximize",
+              "next-window": "NextWindow", "reload": "Reconfigure"}
+    if a in simple:
+        return [(simple[a], {})]
+    if a == "exit":
+        return [("Exit", {"prompt": "no"} if ob else {})]
+    if a == "focus":
+        return [("NextWindow" if arg in ("r", "d") else "PreviousWindow", {})]
+    if a == "move":
+        return [("MoveToEdge" + edge[arg], {})] if ob else [("MoveToEdge", {"direction": words[arg]})]
+    if a == "resize":
+        side, amount = {"l": ("right", -40), "r": ("right", 40),
+                        "u": ("bottom", -40), "d": ("bottom", 40)}[arg]
+        return [("ResizeRelative", {side: amount})]
+    if a == "workspace":
+        return [("GoToDesktop", {"to": arg})]
+    if a == "sendto":
+        return [("SendToDesktop", {"to": arg, "follow": "no"})]
+    return None
+
+
+def render_action(name, attrs, flavor):
+    if flavor == "labwc":
+        at = "".join(f" {k}={quoteattr(str(v))}" for k, v in attrs.items())
+        return f'<action name="{name}"{at} />'
+    inner = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in attrs.items())
+    return f'<action name="{name}">{inner}</action>' if inner else f'<action name="{name}" />'
+
+
+def gen_xml(items, mod, flavor):
+    xml_mods = {"ALT": "A", "SUPER": "W", "CTRL": "C", "SHIFT": "S"}
+    out = [f"    <!-- {BEGIN} (generated: edit ~/.config/uconsole-keys/shortcuts.conf, "
+           f"then run uconsole-keys apply) -->"]
+    for it in items:
+        acts = xml_actions(it["action"], it["arg"], flavor)
+        if not acts:
+            warn(f"line {it['line']}: action '{it['action']}' not supported; skipped")
+            continue
+        key = "-".join([xml_mods[m] for m in it["mods"]] + [it["key"]])
+        out.append(f"    <!-- {it['desc'].replace('--', '-')} -->")
+        out.append(f"    <keybind key={quoteattr(key)}>")
+        out += [f"      {render_action(n, a, flavor)}" for n, a in acts]
+        out.append("    </keybind>")
+    out.append(f"    <!-- {END} -->")
+    return "\n".join(out) + "\n"
+
+
+# --------------------------------------------------------------------------- file edits
+
+def backup_once(path):
+    bak = path + ".uck-backup"
+    if os.path.exists(path) and not os.path.exists(bak):
+        shutil.copy2(path, bak)
+        print(f"Backed up {path} -> {bak}")
+
+
+def write_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def ensure_line(path, line, label):
+    text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    if line in text:
+        return
+    backup_once(path)
+    write_file(path, text + ("" if text.endswith("\n") or not text else "\n") + f"\n# {label}\n{line}\n")
+    print(f"Added to {path}: {line}")
+
+
+def drop_line(path, line):
+    if not os.path.exists(path):
+        return
+    text = open(path, encoding="utf-8").read()
+    new = re.sub(r"\n?# uconsole-keys\n" + re.escape(line) + r"\n?", "\n", text)
+    if new != text:
+        write_file(path, new)
+
+
+BLOCK_RE = re.compile(r"[ \t]*<!-- " + re.escape(BEGIN) + r".*?" + re.escape(END) + r" -->[ \t]*\n?", re.S)
+MINIMAL_XML = ('<?xml version="1.0"?>\n<labwc_config>\n  <keyboard>\n    <default />\n'
+               '  </keyboard>\n</labwc_config>\n')
+
+
+def merge_xml(path, block, template=None):
+    if not os.path.exists(path):
+        src = template if template and os.path.exists(template) else None
+        text = open(src, encoding="utf-8").read() if src else MINIMAL_XML
+    else:
+        text = open(path, encoding="utf-8").read()
+        backup_once(path)
+    text = BLOCK_RE.sub("", text)
+    idx = text.rfind("</keyboard>")
+    if idx != -1:
+        text = text[:idx].rstrip() + "\n" + block + "  " + text[idx:]
+    else:
+        close = text.rfind("</labwc_config>")
+        if close == -1:
+            close = text.rfind("</openbox_config>")
+        if close == -1:
+            die(f"{path} has no </keyboard> or closing config tag; add a <keyboard></keyboard> section first")
+        text = text[:close] + "  <keyboard>\n    <default />\n" + block + "  </keyboard>\n" + text[close:]
+    write_file(path, text)
+
+
+def strip_xml(path):
+    if not os.path.exists(path):
+        return False
+    text = open(path, encoding="utf-8").read()
+    new = BLOCK_RE.sub("", text)
+    if new != text:
+        write_file(path, new)
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- window managers
+
+def paths(wm):
+    cfg = os.path.join(HOME, ".config")
+    if wm == "labwc":
+        return {"rc": os.path.join(cfg, "labwc", "rc.xml"), "template": "/etc/xdg/labwc/rc.xml"}
+    if wm == "openbox":
+        pi = os.path.join(cfg, "openbox", "lxde-pi-rc.xml")
+        std = os.path.join(cfg, "openbox", "rc.xml")
+        rc = pi if os.path.exists(pi) else std
+        return {"rc": rc, "template": "/etc/xdg/openbox/rc.xml"}
+    if wm == "hyprland":
+        return {"main": os.path.join(cfg, "hypr", "hyprland.conf"),
+                "gen": os.path.join(cfg, "hypr", "uconsole-keys.conf"),
+                "line": "source = ~/.config/hypr/uconsole-keys.conf"}
+    d = os.path.join(cfg, wm)
+    return {"main": os.path.join(d, "config"), "gen": os.path.join(d, "uconsole-keys.conf"),
+            "line": f"include ~/.config/{wm}/uconsole-keys.conf",
+            "template": "/etc/sway/config" if wm == "sway" else "/etc/i3/config"}
+
+
+def detect():
+    env = os.environ
+    desktop = (env.get("XDG_CURRENT_DESKTOP", "") + ":" + env.get("XDG_SESSION_DESKTOP", "")).lower()
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE") or "hypr" in desktop:
+        return "hyprland"
+    if env.get("SWAYSOCK") or "sway" in desktop:
+        return "sway"
+    if env.get("I3SOCK") or re.search(r"\bi3\b", desktop):
+        return "i3"
+    if "labwc" in desktop:
+        return "labwc"
+    if "openbox" in desktop or "lxde" in desktop:
+        return "openbox"
+    for name, proc in (("labwc", "labwc"), ("hyprland", "Hyprland"), ("sway", "sway"),
+                       ("i3", "i3"), ("openbox", "openbox")):
+        if shutil.which("pgrep") and subprocess.run(["pgrep", "-x", proc],
+                                                   capture_output=True).returncode == 0:
+            return name
+    return None
+
+
+def run_quiet(cmd):
+    if shutil.which(cmd[0]):
+        subprocess.run(cmd, capture_output=True)
+        return True
+    return False
+
+
+def set_setting(path, name, value):
+    text = open(path, encoding="utf-8").read()
+    new, n = re.subn(rf"^{name}\s*=.*$", f"{name:<8} = {value}", text, count=1, flags=re.M)
+    if n == 0:
+        new = f"{name} = {value}\n" + text
+    write_file(path, new)
+
+
+def read_state():
+    state = {}
+    if os.path.exists(STATE_FILE):
+        for line in open(STATE_FILE, encoding="utf-8"):
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                state[k] = v
+    return state
+
+
+def cmd_apply(args):
+    sc = find_shortcuts()
+    if args.mod and not args.dry_run and os.path.abspath(sc) == os.path.abspath(USER_SHORTCUTS):
+        set_setting(sc, "mod", args.mod.upper())
+    settings, entries = load(sc)
+    mod = (args.mod or settings.get("mod", "ALT")).upper()
+    mod = MOD_NAMES.get(mod.lower(), mod)
+    if mod not in MOD_DISPLAY:
+        die(f"unknown modifier '{mod}' (use ALT, SUPER, CTRL or SHIFT)")
+    wm = (args.wm or detect() or read_state().get("wm") or "").lower()
+    if wm not in WMS:
+        die("could not detect your window manager; pass --wm " + "|".join(WMS))
+    items = prepare(entries, resolve_settings(settings), mod)
+    p = paths(wm)
+
+    if wm in ("labwc", "openbox"):
+        text = gen_xml(items, mod, wm)
+    elif wm == "hyprland":
+        text = gen_hyprland(items, mod)
+    else:
+        text = gen_sway(items, mod)
+    if args.dry_run:
+        print(text, end="")
+        return
+
+    if wm in ("labwc", "openbox"):
+        merge_xml(p["rc"], text, p["template"])
+        target = p["rc"]
+    else:
+        write_file(p["gen"], text)
+        if not os.path.exists(p["main"]):
+            tpl = p.get("template")
+            if tpl and os.path.exists(tpl):
+                os.makedirs(os.path.dirname(p["main"]), exist_ok=True)
+                shutil.copy2(tpl, p["main"])
+                print(f"Created {p['main']} from {tpl}")
+            else:
+                warn(f"{p['main']} does not exist; creating one that only loads the shortcuts")
+        ensure_line(p["main"], p["line"], "uconsole-keys")
+        target = p["gen"]
+    os.makedirs(CFG_DIR, exist_ok=True)
+    write_file(STATE_FILE, f"wm={wm}\nmod={mod}\n")
+    print(f"Wrote {len(items)} shortcuts for {wm} ({MOD_DISPLAY[mod]} as main modifier): {target}")
+
+    if not args.no_reload:
+        reload_cmd = {"labwc": ["labwc", "--reconfigure"], "openbox": ["openbox", "--reconfigure"],
+                      "hyprland": ["hyprctl", "reload"], "sway": ["swaymsg", "reload"],
+                      "i3": ["i3-msg", "reload"]}[wm]
+        if run_quiet(reload_cmd):
+            print("Reloaded " + wm + ".")
+        else:
+            print(f"Could not run {' '.join(reload_cmd)}; log out and back in to apply.")
+    print(f"Press {MOD_DISPLAY[mod]}+F1 for the shortcut list.")
+
+
+def cmd_remove(args):
+    wm = (args.wm or read_state().get("wm") or detect() or "").lower()
+    if wm not in WMS:
+        die("pass --wm " + "|".join(WMS))
+    p = paths(wm)
+    if wm in ("labwc", "openbox"):
+        print("Removed generated block." if strip_xml(p["rc"]) else "Nothing to remove.")
+    else:
+        if os.path.exists(p["gen"]):
+            os.remove(p["gen"])
+        drop_line(p["main"], p["line"])
+        print(f"Removed {p['gen']} and its include line.")
+    if os.path.exists(STATE_FILE):
+        os.remove(STATE_FILE)
+
+
+# --------------------------------------------------------------------------- everyday commands
+
+def current_items():
+    settings, entries = load(find_shortcuts())
+    mod = read_state().get("mod") or settings.get("mod", "ALT")
+    mod = MOD_NAMES.get(mod.lower(), mod.upper())
+    return prepare(entries, resolve_settings(settings), mod)
+
+
+def cmd_list(_):
+    print(render_list(current_items()))
+
+
+def popup_opts():
+    settings, _ = load(find_shortcuts())
+
+    def num(name, default):
+        try:
+            return max(1, int(settings.get(name, default)))
+        except ValueError:
+            return default
+    return num("popup_width", 50), num("popup_lines", 8), settings.get("popup_font", "monospace:size=10")
+
+
+def cmd_show(_):
+    text = render_list(current_items())
+    width, lines, font = popup_opts()
+    candidates = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        candidates += [["fuzzel", "--dmenu", "--prompt", "Shortcuts: ", "--width", str(width),
+                        "--lines", str(lines), "--font", font],
+                       ["wofi", "--dmenu", "--prompt", "Shortcuts", "--width", str(width * 9),
+                        "--height", str(lines * 30 + 50), "--cache-file", "/dev/null"],
+                       ["bemenu", "-p", "Shortcuts", "-l", str(lines)]]
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append(["rofi", "-dmenu", "-i", "-p", "Shortcuts", "-l", str(lines)])
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            subprocess.run(cmd, input=text, text=True)
+            return
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tmp:
+        tmp.write(text + "\n")
+    for term in ("foot", "lxterminal", "alacritty", "kitty", "xterm"):
+        if shutil.which(term):
+            subprocess.run([term, "-e", "less", "-R", tmp.name])
+            os.unlink(tmp.name)
+            return
+    os.unlink(tmp.name)
+    print(text)
+
+
+def cmd_check(_):
+    settings, entries = load(find_shortcuts())
+    s = resolve_settings(settings)
+    missing = {}
+    for it in prepare(entries, s, "ALT"):
+        if it["action"] in ("exec", "exec-repeat"):
+            exe = it["arg"].split()[0]
+            if exe != s["uck"] and not shutil.which(os.path.expanduser(exe)):
+                missing.setdefault(exe, []).append(it["desc"])
+    if not missing:
+        print("All commands used by your shortcuts are installed.")
+        return
+    print("Not installed (these shortcuts won't work yet):")
+    for exe, descs in missing.items():
+        print(f"  {exe}: {descs[0]}")
+
+
+def notify(msg):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-t", "1500", "uconsole-keys", msg])
+
+
+def cmd_shot(args):
+    for tool in ("grim", "slurp", "wl-copy") if args.kind == "region" else ("grim",):
+        if not shutil.which(tool):
+            notify(f"{tool} is not installed")
+            die(f"{tool} is not installed")
+    if args.kind == "region":
+        geo = subprocess.run(["slurp"], capture_output=True, text=True).stdout.strip()
+        if not geo:
+            return
+        grim = subprocess.Popen(["grim", "-g", geo, "-"], stdout=subprocess.PIPE)
+        subprocess.run(["wl-copy"], stdin=grim.stdout)
+        grim.wait()
+        notify("Screenshot copied to clipboard")
+    else:
+        folder = os.path.join(HOME, "Pictures")
+        os.makedirs(folder, exist_ok=True)
+        name = datetime.datetime.now().strftime("screenshot-%Y-%m-%d-%H%M%S.png")
+        subprocess.run(["grim", os.path.join(folder, name)])
+        notify(f"Saved {name}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="uconsole-keys", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("apply")
+    a.add_argument("--wm", choices=WMS)
+    a.add_argument("--mod", help="ALT, SUPER, CTRL or SHIFT")
+    a.add_argument("--no-reload", action="store_true")
+    a.add_argument("--dry-run", action="store_true", help="print the generated config only")
+    a.set_defaults(fn=cmd_apply)
+    r = sub.add_parser("remove")
+    r.add_argument("--wm", choices=WMS)
+    r.set_defaults(fn=cmd_remove)
+    sub.add_parser("detect").set_defaults(fn=lambda _: print(detect() or "unknown"))
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    sub.add_parser("show").set_defaults(fn=cmd_show)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    s = sub.add_parser("shot")
+    s.add_argument("kind", choices=("region", "full"))
+    s.set_defaults(fn=cmd_shot)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
